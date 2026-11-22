@@ -68,6 +68,17 @@ interface ServerConfig {
    */
   relayMaxDurationMs: number;
   relayMaxDataBytes: number;
+  /**
+   * Max concurrent circuit-relay reservations the relay will grant. Must EXCEED
+   * the expected fleet so no peer (especially the utility server) is starved.
+   */
+  relayMaxReservations: number;
+  /** Reservation TTL (ms) — a reservation with no refresh is dropped after this. */
+  relayReservationTtlMs: number;
+  /** Connection-manager max total simultaneous connections. */
+  maxConnections: number;
+  /** Stale-connection sweep interval (ms); 0 disables the reaper. */
+  staleConnectionSweepMs: number;
 }
 
 /** Operational CLI overrides (identity/address come from `.env`, not flags). */
@@ -79,6 +90,10 @@ interface CliArgs {
   noRelay?: boolean;
   relayMaxDurationMs?: number;
   relayMaxDataBytes?: number;
+  relayMaxReservations?: number;
+  relayReservationTtlMs?: number;
+  maxConnections?: number;
+  noStaleReap?: boolean;
 }
 
 function parseArgs(): CliArgs {
@@ -94,6 +109,10 @@ function parseArgs(): CliArgs {
     else if (arg === '--no-relay') { opts.noRelay = true; }
     else if (arg === '--relay-duration' && next()) { opts.relayMaxDurationMs = parseInt(next(), 10); i++; }
     else if (arg === '--relay-max-bytes' && next()) { opts.relayMaxDataBytes = parseInt(next(), 10); i++; }
+    else if (arg === '--relay-max-reservations' && next()) { opts.relayMaxReservations = parseInt(next(), 10); i++; }
+    else if (arg === '--relay-reservation-ttl' && next()) { opts.relayReservationTtlMs = parseInt(next(), 10); i++; }
+    else if (arg === '--max-connections' && next()) { opts.maxConnections = parseInt(next(), 10); i++; }
+    else if (arg === '--no-stale-reap') { opts.noStaleReap = true; }
   }
   return opts;
 }
@@ -132,6 +151,18 @@ async function resolveConfig(): Promise<ServerConfig> {
     relayMaxDataBytes: Number.isFinite(args.relayMaxDataBytes)
       ? (args.relayMaxDataBytes as number)
       : 10 * 1024 * 1024,
+    // Relay reliability knobs. Defaults are fleet-sized (see
+    // BootstrapServerOptions); overridable per-run via CLI flags.
+    relayMaxReservations: Number.isFinite(args.relayMaxReservations)
+      ? (args.relayMaxReservations as number)
+      : 512,
+    relayReservationTtlMs: Number.isFinite(args.relayReservationTtlMs)
+      ? (args.relayReservationTtlMs as number)
+      : 2 * 60 * 60 * 1000,
+    maxConnections: Number.isFinite(args.maxConnections)
+      ? (args.maxConnections as number)
+      : 512,
+    staleConnectionSweepMs: args.noStaleReap ? 0 : 60_000,
   };
 }
 
@@ -164,6 +195,17 @@ Options (operational overrides only — no address/identity flags):
                         (default: 3600000 = 1 hour)
   --relay-max-bytes <n> Max bytes ONE relayed connection may transfer.
                         0 = unlimited. (default: 10485760 = 10 MB)
+  --relay-max-reservations <n>
+                        Max concurrent circuit-relay reservations. Must exceed
+                        the expected fleet so no peer is starved.
+                        (default: 512)
+  --relay-reservation-ttl <ms>
+                        Reservation TTL; a reservation with no refresh is
+                        dropped after this. (default: 7200000 = 2 hours)
+  --max-connections <n> Max total simultaneous libp2p connections.
+                        (default: 512)
+  --no-stale-reap      Disable the stale-connection reaper (which pings every
+                        connected peer and closes those that stop answering).
   --help                Show this help
 
 The address and ports are NOT flags — set them in the .env
@@ -239,6 +281,12 @@ async function main() {
       // visible at the call site and settable via CLI.
       relayMaxDuration: config.relayMaxDurationMs,
       relayMaxData: BigInt(config.relayMaxDataBytes),
+      // Relay reliability: reservation capacity/TTL, connection limits and the
+      // stale-connection reaper. All default to fleet-sized values.
+      relayMaxReservations: config.relayMaxReservations,
+      relayReservationTtlMs: config.relayReservationTtlMs,
+      maxConnections: config.maxConnections,
+      staleConnectionSweepMs: config.staleConnectionSweepMs,
     });
 
     await server.start();

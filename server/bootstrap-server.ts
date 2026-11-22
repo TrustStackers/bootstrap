@@ -23,6 +23,8 @@ import { yamux } from '@chainsafe/libp2p-yamux';
 import { identify } from '@libp2p/identify';
 import { webSockets } from '@libp2p/websockets';
 import { RELAY_V2_HOP_CODEC, RELAY_V2_STOP_CODEC } from '@libp2p/circuit-relay-v2';
+import { peerIdFromString } from '@libp2p/peer-id';
+import type { PeerId } from '@libp2p/interface';
 import type { BootstrapAPI, RelayCircuit } from '../api/bootstrap-api.js';
 
 import type { PeerDb } from '../db/peer-db.js';
@@ -71,6 +73,81 @@ export interface BootstrapServerOptions {
    * `--relay-max-bytes` / `RELAY_MAX_DATA_BYTES`.
    */
   relayMaxData?: bigint;
+
+  // ── Connection-manager limits ──────────────────────────────────────────────
+  //
+  // The relay/bootstrap node previously inherited libp2p's connection-manager
+  // defaults (300 connections / 10 pending inbound / 5 inbound connections per
+  // second PER SOURCE IP). Those are sized for a small peer set and are the wrong
+  // shape for a rendezvous/relay that must admit a whole agent fleet as it
+  // connects and reconnects on demand. They are now explicit and fleet-sized.
+
+  /**
+   * Max total simultaneous connections (inbound + outbound). Default 512.
+   *
+   * Sized ABOVE the expected fleet so the whole fleet can be connected at once
+   * while still leaving headroom for relay circuits and reconnect churn.
+   */
+  maxConnections?: number;
+  /**
+   * Max concurrent INBOUND handshakes in flight. Default 50.
+   *
+   * A fleet reconnecting after a blip arrives in a burst; the library default of
+   * 10 refuses the overflow, which surfaces client-side as a connect failure.
+   */
+  maxIncomingPendingConnections?: number;
+  /**
+   * Max inbound connections accepted PER SECOND from a single source IP.
+   * Default 25.
+   *
+   * Raised from the library default of 5: agents behind one NAT/office IP all
+   * share a source address, so the default throttles legitimate peers.
+   */
+  inboundConnectionThreshold?: number;
+
+  // ── Circuit-relay reservation capacity ─────────────────────────────────────
+
+  /**
+   * Max concurrent circuit-relay reservations the relay will grant. Default 512.
+   *
+   * THIS IS THE FIX FOR RESERVATION STARVATION. The library default is 15, and
+   * every peer that wants to be reachable via `/p2p-circuit` (the utility server
+   * and any agent behind NAT) needs a reservation. With a cap of 15 the 16th
+   * peer is answered RESERVATION_REFUSED, and — worse — the utility server can be
+   * locked out by agents that reserved first, making it unreachable to every
+   * NAT'd agent. Sized here to EXCEED the expected fleet so no legitimate peer is
+   * starved. Raise it with `--relay-max-reservations` when the fleet grows.
+   */
+  relayMaxReservations?: number;
+  /**
+   * Reservation TTL (ms). Default 2 hours.
+   *
+   * A reservation with no refresh is dropped after this. Made explicit (the
+   * library default is 2h) so a version bump cannot change it silently. Kept at
+   * 2h because the circuit-relay transport refreshes it ~5 min before expiry.
+   */
+  relayReservationTtlMs?: number;
+
+  // ── Stale-connection reaping ───────────────────────────────────────────────
+
+  /**
+   * How often to sweep for dead connections (ms). Default 60_000; `0` disables.
+   *
+   * The relay server has no idle timeout and only learns a peer is gone from TCP
+   * errors, so a half-open connection (agent killed without FIN) can linger
+   * indefinitely and keep the peer's DB row looking `connected`. The sweep pings
+   * every connected peer and closes the ones that stop answering.
+   */
+  staleConnectionSweepMs?: number;
+  /** Per-ping timeout for the sweep (ms). Default 10_000. */
+  staleConnectionPingTimeoutMs?: number;
+  /**
+   * Consecutive failed sweeps before a connection is closed. Default 3.
+   *
+   * Three sweeps at the default cadence is ~3 minutes — long enough to ride out
+   * a transient stall, short enough to reclaim a dead slot promptly.
+   */
+  staleConnectionFailures?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +172,17 @@ export class BootstrapServer {
       enableRelay: options.enableRelay ?? true,
       bootstrapPeers: options.bootstrapPeers ?? [],
       seedHex: options.seedHex ?? '',
-      relayMaxDuration: options.relayMaxDuration ?? 1 * 60 * 60 * 1000, // 1 hours
+      relayMaxDuration: options.relayMaxDuration ?? 1 * 60 * 60 * 1000, // 1 hour
       relayMaxData: options.relayMaxData ?? BigInt(10 * 1024 * 1024), // 10 MB
+      // Fleet-sized connection + reservation limits (see the option docs above).
+      maxConnections: options.maxConnections ?? 512,
+      maxIncomingPendingConnections: options.maxIncomingPendingConnections ?? 50,
+      inboundConnectionThreshold: options.inboundConnectionThreshold ?? 25,
+      relayMaxReservations: options.relayMaxReservations ?? 512,
+      relayReservationTtlMs: options.relayReservationTtlMs ?? 2 * 60 * 60 * 1000, // 2 hours
+      staleConnectionSweepMs: options.staleConnectionSweepMs ?? 60_000,
+      staleConnectionPingTimeoutMs: options.staleConnectionPingTimeoutMs ?? 10_000,
+      staleConnectionFailures: options.staleConnectionFailures ?? 3,
     };
   }
 
@@ -207,6 +293,11 @@ export class BootstrapServer {
     // Build services
     const services: Record<string, any> = {
       identify: identify(),
+      // Ping is used by the stale-connection reaper below to tell a live-but-idle
+      // peer from a dead one. `runOnLimitedConnection: false` keeps the probe off
+      // relayed (limited) connections so it can never consume a relay session
+      // grant — the relay's own inbound connections are direct anyway.
+      ping: (await import('@libp2p/ping')).ping({ runOnLimitedConnection: false }),
     };
 
     if (enableRelay) {
@@ -215,6 +306,14 @@ export class BootstrapServer {
         reservations: {
           defaultDurationLimit: this.options.relayMaxDuration,
           defaultDataLimit: this.options.relayMaxData,
+          // Reservation capacity + TTL are set EXPLICITLY. The library defaults
+          // (15 reservations / 2h) are a starvation trap: the 16th peer that
+          // wants to be reachable via /p2p-circuit is refused, and the utility
+          // server can be locked out of relay reachability by agents that
+          // reserved first. See the option docs for the sizing rationale.
+          maxReservations: this.options.relayMaxReservations,
+          reservationTtl: this.options.relayReservationTtlMs,
+          applyDefaultLimit: true,
         },
       });
 
@@ -238,6 +337,14 @@ export class BootstrapServer {
           'relay resources indefinitely.',
         );
       }
+
+      // Reservation capacity is the other half of relay reliability: a peer that
+      // cannot obtain a reservation is reachable only directly. Announce it so
+      // the effective value is visible rather than buried in a library default.
+      this.api.emitInfo(
+        `Relay reservation capacity: ${this.options.relayMaxReservations} concurrent slot(s), ` +
+        `TTL ${Math.round(this.options.relayReservationTtlMs / 60_000)}min`,
+      );
     }
 
     if (enableDht) {
@@ -252,6 +359,15 @@ export class BootstrapServer {
       streamMuxers: [yamux()],
       connectionEncrypters: [noise()],
       peerDiscovery,
+      // Explicit connection-manager limits. The library defaults (300 total /
+      // 10 pending inbound / 5 inbound per second per source IP) are sized for a
+      // small peer set and refuse a reconnecting fleet. See
+      // BootstrapServerOptions for each value's rationale.
+      connectionManager: {
+        maxConnections: this.options.maxConnections,
+        maxIncomingPendingConnections: this.options.maxIncomingPendingConnections,
+        inboundConnectionThreshold: this.options.inboundConnectionThreshold,
+      },
       services,
     } as any);
 
@@ -345,6 +461,23 @@ export class BootstrapServer {
     // Start periodic relay activity monitor (scans active circuit relays every 10s)
     this.startRelayMonitor();
 
+    // Start the stale-connection reaper: pings every connected peer and closes
+    // those that stop answering (a half-open connection otherwise lingers — see
+    // BootstrapServerOptions.staleConnectionSweepMs).
+    this.startStaleConnectionReaper();
+
+    this.api.emitInfo(
+      `Connection limits: max=${this.options.maxConnections}, ` +
+      `pendingInbound=${this.options.maxIncomingPendingConnections}, ` +
+      `inboundPerIpPerSec=${this.options.inboundConnectionThreshold}`,
+    );
+    this.api.emitInfo(
+      this.options.staleConnectionSweepMs > 0
+        ? `Stale-connection reaper: sweep every ${Math.round(this.options.staleConnectionSweepMs / 1000)}s, ` +
+          `close after ${this.options.staleConnectionFailures} failed ping(s)`
+        : 'Stale-connection reaper: disabled',
+    );
+
     return peerId;
   }
 
@@ -380,6 +513,17 @@ export class BootstrapServer {
   /** Disconnected circuits older than this (ms) are removed from the list. */
   private static readonly RELAY_STALE_DISCONNECT_MS = 5 * 60 * 1000; // 5 minutes
 
+  /** Interval handle for the 10s relay monitor (cleared on stop). */
+  private relayMonitorTimer: ReturnType<typeof setInterval> | null = null;
+  /** Interval handle for the stale-connection reaper (cleared on stop). */
+  private staleReaperTimer: ReturnType<typeof setInterval> | null = null;
+  /** Re-entrancy guard so overlapping sweeps cannot double-close a connection. */
+  private staleReapInFlight = false;
+  /** Consecutive failed ping sweeps per peer id (cleared on any success). */
+  private stalePingFailures = new Map<string, number>();
+  /** Latches the one-shot "reservation store is full" warning. */
+  private reservationCapacityWarned = false;
+
   /**
    * The set of peer IDs that currently hold a circuit-relay reservation on this
    * relay, read from the circuit-relay server's reservation store (the
@@ -405,8 +549,130 @@ export class BootstrapServer {
     }
   }
 
+  /**
+   * Current circuit-relay reservation-store usage, for capacity reporting.
+   * Returns `{ used: 0, capacity: 0 }` when relay is disabled or unavailable.
+   *
+   * Exposed so an operator (or a future health endpoint) can see how close the
+   * relay is to its reservation ceiling — the condition that silently makes
+   * NAT'd peers unreachable.
+   */
+  getRelayReservationUsage(): { used: number; capacity: number } {
+    try {
+      const store = (this.node as any)?.services?.circuitRelayServer?.reservationStore;
+      const used = typeof store?.reservations?.size === 'number' ? store.reservations.size : 0;
+      const capacity = typeof store?.maxReservations === 'number' ? store.maxReservations : 0;
+      return { used, capacity };
+    } catch {
+      return { used: 0, capacity: 0 };
+    }
+  }
+
+  /**
+   * Start the stale-connection reaper (no-op when disabled with a 0 interval).
+   *
+   * Independent of the relay monitor on purpose: reaping is about the raw libp2p
+   * connection table, whereas the monitor only reconciles DISPLAY state. The
+   * timer is `unref`'d so it never holds the process open on its own.
+   */
+  private startStaleConnectionReaper(): void {
+    if (this.options.staleConnectionSweepMs <= 0) return;
+    this.staleReaperTimer = setInterval(() => {
+      void this.reapStaleConnections();
+    }, this.options.staleConnectionSweepMs);
+    this.staleReaperTimer.unref?.();
+  }
+
+  /**
+   * Ping every connected peer once and close the connections of peers that stop
+   * answering.
+   *
+   * WHY: the relay server has no idle timeout and, unlike the clients, does not
+   * poll a liveness signal — it only learns a peer is gone when an in-flight
+   * write fails on TCP. An agent killed without a FIN (crash, power loss, frozen
+   * VM) can therefore leave a half-open connection that libp2p still reports as
+   * open, keeping the peer's DB row at `connected = 1` indefinitely and
+   * occupying a connection slot. A ping sweep is the cheapest way to make
+   * "connected" mean "actually reachable".
+   *
+   * SAFETY: a peer that simply does not implement `/ipfs/ping` is NOT treated as
+   * stale (its streak is cleared, not counted) so a live-but-pingless peer is
+   * never reaped. Closing is deliberately lazy — `staleConnectionFailures`
+   * consecutive misses, not one — so a transient stall does not sever a healthy
+   * peer.
+   */
+  private async reapStaleConnections(): Promise<void> {
+    if (!this.node || this.staleReapInFlight) return;
+    const pingService = (this.node as any)?.services?.ping;
+    if (!pingService || typeof pingService.ping !== 'function') return;
+
+    this.staleReapInFlight = true;
+    try {
+      // One probe per PEER — a peer may hold several connections, and one probe
+      // proves liveness for all of them.
+      const peerIds = new Set<string>();
+      for (const conn of this.node.getConnections()) {
+        const id = (conn as any).remotePeer?.toString?.();
+        if (id) peerIds.add(id);
+      }
+
+      for (const peerIdStr of peerIds) {
+        if (!this.node) return; // stopped mid-sweep
+        let peerIdObj: PeerId;
+        try {
+          peerIdObj = peerIdFromString(peerIdStr);
+        } catch {
+          continue; // unparseable id — nothing to dial
+        }
+
+        try {
+          const signal = AbortSignal.timeout(this.options.staleConnectionPingTimeoutMs);
+          await pingService.ping(peerIdObj, { signal });
+          this.stalePingFailures.delete(peerIdStr); // alive — clear any streak
+        } catch (err) {
+          if (isUnsupportedProtocolError(err)) {
+            this.stalePingFailures.delete(peerIdStr);
+            continue;
+          }
+          const failures = (this.stalePingFailures.get(peerIdStr) ?? 0) + 1;
+          this.stalePingFailures.set(peerIdStr, failures);
+          if (failures >= this.options.staleConnectionFailures) {
+            await this.closeStaleConnections(peerIdObj, peerIdStr, failures);
+          }
+        }
+      }
+
+      // Drop streaks for peers that are no longer connected, so the map cannot
+      // grow without bound over the life of a long-running relay.
+      for (const key of [...this.stalePingFailures.keys()]) {
+        if (!peerIds.has(key)) this.stalePingFailures.delete(key);
+      }
+    } catch {
+      // Best-effort — a sweep error must never kill the timer.
+    } finally {
+      this.staleReapInFlight = false;
+    }
+  }
+
+  /** Close every connection to a peer judged stale, and report it once. */
+  private async closeStaleConnections(peerIdObj: PeerId, peerIdStr: string, failures: number): Promise<void> {
+    if (!this.node) return;
+    // Re-read the live connection list: the peer may have reconnected since the
+    // ping failed, and closing a fresh connection would be wrong.
+    const conns = this.node.getConnections(peerIdObj);
+    for (const conn of conns) {
+      try { await conn.close(); } catch { /* ignore — closing is best-effort */ }
+    }
+    this.stalePingFailures.delete(peerIdStr);
+    if (conns.length > 0) {
+      this.api.emitInfo(
+        `Reaped stale connection to ${peerIdStr.slice(0, 12)}... after ${failures} failed ping(s)`,
+      );
+    }
+  }
+
   private startRelayMonitor(): void {
-    setInterval(() => {
+    this.relayMonitorTimer = setInterval(() => {
       if (!this.node) return;
       try {
         const connections = (this.node as any).getConnections?.() ?? [];
@@ -495,6 +761,27 @@ export class BootstrapServer {
           this.api.emitInfo(`Pruned ${prunedTest} expired test peer(s)`);
         }
 
+        // Reservation-capacity watch. A full reservation store is SILENT at the
+        // library level (peers are simply refused) and is exactly the condition
+        // that leaves NAT'd peers unreachable, so surface it once per episode —
+        // not every tick — and announce recovery when it clears.
+        const usage = this.getRelayReservationUsage();
+        if (usage.capacity > 0 && usage.used >= usage.capacity) {
+          if (!this.reservationCapacityWarned) {
+            this.reservationCapacityWarned = true;
+            this.api.emitInfo(
+              `WARNING: relay reservation store is FULL (${usage.used}/${usage.capacity}) — ` +
+              'peers without a reservation are reachable only directly. ' +
+              'Raise relayMaxReservations (--relay-max-reservations) if this persists.',
+            );
+          }
+        } else if (this.reservationCapacityWarned) {
+          this.reservationCapacityWarned = false;
+          this.api.emitInfo(
+            `Relay reservation store has capacity again (${usage.used}/${usage.capacity})`,
+          );
+        }
+
         // Always report so the relay pane shows a live readout (0 when idle).
         this.api.emitRelayMonitor(relayConnCount);
         this.api.setRelayCircuits([...this.relayCircuits.values()]);
@@ -502,6 +789,7 @@ export class BootstrapServer {
         // Best-effort — relay monitor errors are non-fatal
       }
     }, 10_000);
+    this.relayMonitorTimer.unref?.();
   }
 
   /**
@@ -554,6 +842,16 @@ export class BootstrapServer {
    * Stop the libp2p node and close all connections.
    */
   async stop(): Promise<void> {
+    // Stop the periodic timers FIRST so a sweep/monitor tick cannot run against
+    // a half-torn-down node.
+    if (this.relayMonitorTimer) {
+      clearInterval(this.relayMonitorTimer);
+      this.relayMonitorTimer = null;
+    }
+    if (this.staleReaperTimer) {
+      clearInterval(this.staleReaperTimer);
+      this.staleReaperTimer = null;
+    }
     if (this.node) {
       await this.node.stop();
       this.node = null;
@@ -592,4 +890,20 @@ export class BootstrapServer {
     }
     return undefined;
   }
+}
+
+/**
+ * True when a failed ping was a "peer does not implement this protocol" error
+ * rather than a liveness failure.
+ *
+ * WHY THIS MATTERS: the stale-connection reaper must not treat a live peer that
+ * simply lacks the `/ipfs/ping` handler as dead — counting that as a failure
+ * would close a healthy connection after the threshold. Matched by name/code so
+ * it does not depend on importing a specific error class from a specific libp2p
+ * version.
+ */
+function isUnsupportedProtocolError(err: unknown): boolean {
+  const name = (err as { name?: string } | undefined)?.name;
+  const code = (err as { code?: string } | undefined)?.code;
+  return name === 'UnsupportedProtocolError' || code === 'ERR_UNSUPPORTED_PROTOCOL';
 }

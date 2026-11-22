@@ -527,6 +527,37 @@ export class PeerDb {
   }
 
   /**
+   * Retire a peer row whose identity has MOVED to a different peer ID.
+   *
+   * A peer ID is derived from key material; when the SAME VID is presented by a
+   * DIFFERENT peer ID, the old ID is dead — the utility server restarted
+   * without its persisted seed and minted a new node key, while its permanent
+   * TSP VID (Slot-A) stayed the same. Discovery must stop offering the
+   * superseded ID, or an agent can still select it as a `utility_server`
+   * candidate and dial a peer that no longer exists.
+   *
+   * WHY DELETE, NOT JUST `markDisconnected`: `markDisconnected` deliberately
+   * PRESERVES `reachable` (a disconnected peer may still be dialable). So a
+   * merely-disconnected row keeps `peer_type = 'utility_server'`, its
+   * `real_did`, and its addresses, and `rowToPeer` still reports it as a
+   * reachable `utility_server` — i.e. it would keep appearing in discovery
+   * forever and could be chosen over the live server. Deleting the row is what
+   * actually removes a superseded peer ID from the registry.
+   *
+   * Relationship rows referencing the peer are removed with it (the same
+   * cleanup the manual Clear-Peers action performs), so no orphan pairs remain.
+   *
+   * Returns the number of peer rows removed (0 when the peer was already gone).
+   */
+  retirePeer(peerId: string): number {
+    this.db.prepare(`DELETE FROM relationships WHERE peer_a = ? OR peer_b = ?`).run(peerId, peerId);
+    const res = this.db.prepare(`DELETE FROM peers WHERE peer_id = ?`).run(peerId) as unknown as {
+      changes?: number | bigint;
+    };
+    return Number(res.changes ?? 0);
+  }
+
+  /**
    * Apply a registration designation (role, net/group, user name, test flag) to
    * an existing peer row. Only the provided fields are written, so a partial
    * designation never clobbers previously-known values.

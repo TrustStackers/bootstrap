@@ -319,8 +319,24 @@ async function buildRegisterResponse(
   api: BootstrapAPI,
   clientSourceAddr?: string,
 ): Promise<BootstrapResponse> {
-  // Merge any additional multiaddrs from the registration message
-  const allAddrs = mergeAddrs(multiaddrs, msg.multiaddrs);
+  // The client's ADVERTISED set is authoritative for where it can be dialled:
+  // it already has relay/wildcard addresses stripped (`buildDialableMultiaddrs`)
+  // and its 0.0.0.0 listen address replaced with a real interface address.
+  //
+  // The peer's OBSERVED source address (`multiaddrs`, i.e. the connection's
+  // remoteAddr) is used ONLY as a FALLBACK when the client advertises nothing
+  // (a relay-only or not-yet-advertising peer). Merging it in unconditionally
+  // published a NAT'd peer's ephemeral source port as one of its dialable
+  // addresses, so every other node wasted a dial on a port where nothing
+  // listens. This mirrors the same rule `upsertConnectedPeer` already applies to
+  // the `peer:connect` path: the registration message is the authoritative
+  // source for dialable addresses.
+  const advertisedAddrs = (msg.multiaddrs ?? []).filter(
+    (a): a is string => typeof a === 'string' && a.length > 0,
+  );
+  const allAddrs = advertisedAddrs.length > 0
+    ? mergeAddrs(advertisedAddrs, []) // de-duplicate the advertised set
+    : multiaddrs;                     // relay-only/not-yet-advertising peer
   peerDb.upsertPeer(peerId, allAddrs, true, true);
   api.onPeerRegistered(peerId, allAddrs);
 
@@ -373,20 +389,27 @@ async function buildRegisterResponse(
   }
 
   // Store VID for OOBI construction.
-  // If another peer already has this VID (e.g., utility server restarted
-  // without a persistent seed and got a new peer ID), mark the old entry
-  // as disconnected so agents don't try to connect to a dead peer.
+  // If another peer already has this VID (e.g. the utility server restarted
+  // without its persisted seed and came back under a NEW peer ID), the old entry
+  // is RETIRED — see PeerDb.retirePeer() — so discovery can never offer a dead
+  // peer ID as a utility-server candidate.
   if (msg.vid) {
     // Find any existing peer with the same VID but different peer ID
     const existingVidPeer = peerDb.findPeerByVid(msg.vid);
     if (existingVidPeer && existingVidPeer.peerId !== peerId) {
       api.emitInfo(
-        `VID collision: ${msg.vid.slice(0, 12)}... was ${existingVidPeer.peerId.slice(0, 12)}... → now ${peerId.slice(0, 12)}... (server restarted?)`,
+        `VID collision: ${msg.vid.slice(0, 12)}... was ${existingVidPeer.peerId.slice(0, 12)}... → now ${peerId.slice(0, 12)}... (server restarted?) — retiring the superseded peer`,
       );
-      // Mark the old peer as disconnected so agents don't try to dial it
-      peerDb.markDisconnected(existingVidPeer.peerId);
-      // Clear the VID from the old peer so it doesn't show up in discovery
-      peerDb.setPeerVid(existingVidPeer.peerId, '');
+      // RETIRE the superseded row outright — do NOT merely mark it disconnected.
+      //
+      // `markDisconnected` preserves `reachable`, so a merely-disconnected row
+      // keeps `peer_type = 'utility_server'`, its `real_did`, and its addresses,
+      // and `rowToPeer` still reports it as a REACHABLE utility_server. It would
+      // then keep appearing in discovery and could be chosen as an agent's
+      // candidate even though its peer ID is dead — exactly the stale-endpoint
+      // hazard this handles. Deleting the row (and its relationship rows)
+      // guarantees a superseded peer ID can never resurface.
+      peerDb.retirePeer(existingVidPeer.peerId);
     }
     peerDb.setPeerVid(peerId, msg.vid);
     api.emitInfo(`VID stored: ${peerId.slice(0, 12)}... → ${msg.vid.slice(0, 12)}...`);

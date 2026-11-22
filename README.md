@@ -105,6 +105,52 @@ Liveness and retention are reconciled automatically:
   suite finishes, without a clean disconnect.
 - **Discovery ordering** — results are ordered connected-first, then by reachability
   scope (`wan`/`dns` before `relay`/`lan`), then most-recently-seen.
+- **Identity & re-registration** — a peer is keyed by its **peer ID**, so a
+  disconnect/reconnect cycle (the utility server dropping for a few minutes and
+  coming back) **updates one row** — it never creates a second registration, and
+  the VTN name, `net` and DID are re-applied on the same row. If a peer reappears
+  under a **new** peer ID but the **same VID** (a server that lost its persisted
+  seed), the superseded row is **retired** (deleted, along with its relationships)
+  so discovery can never offer a dead peer ID as a utility-server candidate.
+- **Advertised addresses win** — the `multiaddrs` published for a peer are the set
+  it **advertises** (relay/wildcard addresses already stripped), never the address
+  it merely connected from. The observed source address is used only as a fallback
+  when a peer advertises nothing, so a NAT'd peer's ephemeral port is never
+  published as a dialable address.
+
+## Connection & relay reliability
+
+The relay/bootstrap node sizes its limits for a **~300-peer fleet** and sets them
+explicitly (the libp2p library defaults are far too small for this role):
+
+| Knob | Default | Why |
+| --- | --- | --- |
+| Circuit-relay reservations | `512` | Every peer that wants to be reachable via `/p2p-circuit` (the utility server + every NAT'd agent) needs a **reservation**. The library default of **15** starves the fleet — the 16th peer is refused, and the utility server can be locked out by agents that reserved first. Keep this **above** the fleet size. |
+| Reservation TTL | `2h` | A reservation with no refresh is dropped after this. |
+| Max connections | `512` | Above the fleet, with headroom for relay circuits and reconnects. |
+| Pending inbound | `50` | A reconnecting fleet arrives in a burst; the default of 10 refuses the overflow. |
+| Inbound per IP per second | `25` | Agents behind one NAT/office IP share a source address; the default of 5 throttles them. |
+
+**Stale-connection reaper** — the relay has no idle timeout, so an agent killed
+without a FIN (crash, power loss, frozen host) can leave a half-open connection
+that libp2p still reports as open, keeping the peer's DB row at `connected = 1`
+and occupying a slot. Every **60s** the reaper pings each connected peer and
+closes a connection only after **3 consecutive** failed sweeps (~3 minutes). A
+peer that does not implement `/ipfs/ping` is never reaped. Disable it with
+`--no-stale-reap`.
+
+All of these are `BootstrapServerOptions` fields with fleet-sized defaults and can
+be overridden per run:
+
+```bash
+npm start -- --relay-max-reservations 1024 --max-connections 1024
+npm start -- --relay-reservation-ttl 3600000     # 1h
+npm start -- --no-stale-reap
+```
+
+When the reservation store reaches capacity the server logs a one-shot
+`WARNING: relay reservation store is FULL …` (and announces recovery when it
+clears), so starvation is visible instead of silent.
 
 ## Key Bindings
 

@@ -1,6 +1,6 @@
 {
   "name": "bootstrap-server",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Standalone libp2p bootstrap server with blessed TUI — peer discovery and circuit relay for the P2P Trust Stack.",
   "private": true,
   "type": "module",
@@ -30,6 +30,7 @@
     "@libp2p/interface": "^3.2.4",
     "@libp2p/kad-dht": "^16.3.4",
     "@libp2p/peer-id": "^6.0.11",
+    "@libp2p/ping": "^3.1.17",
     "@libp2p/tcp": "^11.0.22",
     "@libp2p/utils": "^7.2.3",
     "@libp2p/websockets": "^10.1.16",
