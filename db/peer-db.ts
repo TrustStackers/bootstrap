@@ -79,6 +79,15 @@ export interface PeerRecord {
   peerType: string;
   vid: string | null;
   did: string | null;
+  /**
+   * The peer's self-resolving CONTACT VID — a long-form `did:peer:4` built from
+   * its own keys — when it advertises one.
+   *
+   * TSP 1.0 puts no document inside a message, so this is the ONLY thing an
+   * agent can resolve about a peer it has never met. Without it no RFI can be
+   * addressed to a server. Stored verbatim: the bootstrap never parses it.
+   */
+  contactDid: string | null;
   /** Network/group (namespace) the peer belongs to, e.g. 'p2pts'. */
   net: string | null;
   /** The peer's user name (bootstrap-facing; not the utility-registered name). */
@@ -135,6 +144,12 @@ export interface PeerDesignation {
   vtnName?: string;
   /** Explicit vta:<net>:<name> URI; else derived from net + agentName. */
   nameUri?: string;
+  /**
+   * The peer's self-resolving contact VID (long-form `did:peer:4`). Carried by
+   * BOTH roles now, but it is the utility server's that matters: it is the only
+   * address an agent can resolve before any relationship exists.
+   */
+  contactDid?: string;
   /** True for a test-suite peer (TTL-pruned). */
   isTest?: boolean;
   /** Unix epoch after which a test peer is pruned (null for non-test). */
@@ -261,6 +276,7 @@ interface PeerRow {
   peer_type: string;
   vid: string | null;
   real_did: string | null;
+  contact_did: string | null;
   net: string | null;
   agent_name: string | null;
   vtn_name: string | null;
@@ -297,6 +313,7 @@ function rowToPeer(row: PeerRow): PeerRecord {
     peerType: row.peer_type,
     vid: row.vid,
     did: row.real_did,
+    contactDid: row.contact_did,
     net: row.net,
     agentName: row.agent_name,
     vtnName: row.vtn_name,
@@ -369,6 +386,7 @@ export class PeerDb {
         registered        INTEGER NOT NULL DEFAULT 0,
         vta_uuid          TEXT,
         real_did          TEXT,
+        contact_did       TEXT,
         vta_name          TEXT,
         subject_kind      TEXT,
         identity_verified INTEGER NOT NULL DEFAULT 0,
@@ -415,6 +433,10 @@ export class PeerDb {
     // is a no-op on an existing database, so a new column has to be applied
     // separately or every read of it fails with "no such column".
     this.addColumnIfMissing('peers', 'vtn_name', 'TEXT');
+    // TSP 1.0: the peer's self-resolving contact VID (see PeerRecord.contactDid).
+    // Nullable — every row registered before 1.0 has none, and an agent that has
+    // not derived one yet must not block discovery.
+    this.addColumnIfMissing('peers', 'contact_did', 'TEXT');
   }
 
   /** Add a column when the table exists and does not already have it. */
@@ -570,6 +592,7 @@ export class PeerDb {
     if (d.agentName !== undefined) { sets.push('agent_name = ?'); vals.push(d.agentName); }
     if (d.vtnName !== undefined) { sets.push('vtn_name = ?'); vals.push(d.vtnName); }
     if (d.nameUri !== undefined) { sets.push('name_uri = ?'); vals.push(d.nameUri); }
+    if (d.contactDid !== undefined) { sets.push('contact_did = ?'); vals.push(d.contactDid); }
     if (d.isTest !== undefined) { sets.push('is_test = ?'); vals.push(d.isTest ? 1 : 0); }
     if (d.expiresAt !== undefined) { sets.push('expires_at = ?'); vals.push(d.expiresAt); }
     if (sets.length === 0) return;

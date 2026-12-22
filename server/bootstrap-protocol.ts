@@ -11,7 +11,10 @@
  * ## Message format (JSON over lpStream)
  *
  * **Register** (peer → server):
- *   { type: "register", peerId: string, multiaddrs: string[], relationships?: { peerId, method }[] }
+ *   { type: "register", peerId: string, multiaddrs: string[], relationships?: { peerId, method }[],
+ *     peerType?: 'agent' | 'utility_server', vid?: string, contactDid?: string,
+ *     net?: string, agentName?: string, vtnName?: string, nameUri?: string, test?: boolean,
+ *     identity?: { vtaUuid?, realDid?, name?, subjectKind? } }
  *
  * **Query** (peer → server):
  *   { type: "query" }
@@ -22,9 +25,22 @@
  *     serverPeerId: string,
  *     serverAddrs: string[],
  *     relayAddr?: string,
- *     peers: { peerId, multiaddrs, connected, reachable }[]
+ *     peers: { peerId, multiaddrs, connected, reachable, peerType?, vid?, did?,
+ *              contactDid?, net?, agentName?, vtnName?, ... }[]
  *   }
  *
+ * ## `vid` vs `contactDid` (TSP 1.0) — NOT interchangeable
+ *
+ *   - `vid` is a CESR-encoded Ed25519 PUBLIC KEY (44 chars). `decodeOobi` runs it
+ *     through `cesrDecode`; putting a DID in this slot throws.
+ *   - `contactDid` is a long-form `did:peer:4` STRING derived from the peer's own
+ *     keys. It is the only address a peer can resolve offline, so it is what a
+ *     strict TSP 1.0 OOBI is addressed to — and the server's `did` cannot do that
+ *     job (a `did:scid:vh` resolves only through the server itself, which the
+ *     agent has not reached yet).
+ *
+ * Both are stored verbatim; this server never parses `contactDid`. A registration
+ * that omits it leaves any previously-stored value intact.
  * ## Bootstrap Server URLs
  *
  * The bootstrap server's peer ID and address are NOT defined here. They live in
@@ -63,6 +79,17 @@ interface RegisterMessage {
   peerType?: 'agent' | 'utility_server';
   /** CESR-encoded Ed25519 public key (VID) for OOBI construction. */
   vid?: string;
+  /**
+   * The registrant's self-resolving CONTACT VID — a long-form `did:peer:4` built
+   * from its own keys.
+   *
+   * TSP 1.0 carries no document inside a message, so this is the only thing an
+   * agent can resolve about a peer it has never met. The utility server MUST send
+   * it: without it, every agent's discovery-based connect is unaddressable (see
+   * `establishUtilityServerFromDiscovery` in app-api), because the server's real
+   * DID is a `did:scid:vh` that only the server itself can resolve.
+   */
+  contactDid?: string;
   /**
    * Network/group (namespace) the peer belongs to, e.g. 'p2pts'. The utility
    * server sends its own namespace; an agent sends the VTN it is joining.
@@ -115,6 +142,13 @@ interface BootstrapResponse {
     peerType?: string;
     /** CESR-encoded Ed25519 public key (VID) for OOBI construction. */
     vid?: string;
+    /** The peer's real DID, resolvable by whoever already knows the peer. */
+    did?: string;
+    /**
+     * The peer's self-resolving CONTACT VID (long-form `did:peer:4`), when it
+     * advertised one. This is what a strict TSP 1.0 OOBI is addressed to.
+     */
+    contactDid?: string;
     /** Network/group (namespace) this peer belongs to, e.g. 'p2pts'. */
     net?: string;
     /** The peer's user name (bootstrap-facing), resolvable as vta:<net>:<agentName>. */
@@ -371,6 +405,10 @@ async function buildRegisterResponse(
     nameUri,
     isTest,
     expiresAt,
+    // Trimmed-and-dropped-when-empty like the rest: an absent contact VID must
+    // leave any previously-stored one intact (setPeerDesignation only writes
+    // provided fields), so a re-registration without it never erases a good value.
+    contactDid: msg.contactDid?.trim() || undefined,
   });
 
   if (msg.peerType) {
@@ -487,6 +525,7 @@ function buildResponse(requestPeerId: string, api: BootstrapAPI, clientSourceAdd
       peerType: p.peerType,
       vid: p.vid ?? undefined,
       did: p.did ?? undefined,
+      contactDid: p.contactDid ?? undefined,
       net: p.net ?? undefined,
       agentName: p.agentName ?? undefined,
       vtnName: p.vtnName ?? undefined,
