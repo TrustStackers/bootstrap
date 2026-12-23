@@ -512,6 +512,8 @@ export class BootstrapServer {
   private static readonly RELAY_DISCONNECT_GRACE = 2;
   /** Disconnected circuits older than this (ms) are removed from the list. */
   private static readonly RELAY_STALE_DISCONNECT_MS = 5 * 60 * 1000; // 5 minutes
+  /** Non-test peers silent & unreachable for this long are pruned (deleted/reinstalled devices). */
+  private static readonly STALE_PEER_MAX_AGE_SECONDS = 24 * 60 * 60; // 24h
 
   /** Interval handle for the 10s relay monitor (cleared on stop). */
   private relayMonitorTimer: ReturnType<typeof setInterval> | null = null;
@@ -603,6 +605,16 @@ export class BootstrapServer {
    */
   private async reapStaleConnections(): Promise<void> {
     if (!this.node || this.staleReapInFlight) return;
+
+    // TTL-prune non-test peers that have been silent AND unreachable for a long
+    // time (a deleted/reinstalled app leaves its old peer_id behind with no
+    // disconnect event). Safe by construction: a peer that is connected,
+    // reachable, or holding a relay reservation is never touched.
+    const pruned = this.peerDb.pruneStalePeers(BootstrapServer.STALE_PEER_MAX_AGE_SECONDS);
+    if (pruned > 0) {
+      console.log(`[bootstrap] pruned ${pruned} stale peer(s) (deleted/reinstalled devices)`);
+    }
+
     const pingService = (this.node as any)?.services?.ping;
     if (!pingService || typeof pingService.ping !== 'function') return;
 
