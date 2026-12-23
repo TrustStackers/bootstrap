@@ -598,6 +598,27 @@ export class PeerDb {
     if (sets.length === 0) return;
     vals.push(peerId);
     this.db.prepare(`UPDATE peers SET ${sets.join(', ')} WHERE peer_id = ?`).run(...vals);
+
+    // ── Same-name re-registration retirement ───────────────────────────────
+    // A fresh install / re-keyed device that registers the SAME name
+    // (vta:<net>:<name>) under a NEW peer id supersedes the old device's row.
+    // The name is the network-visible handle; the old peer id must not keep
+    // being offered as a candidate for it. Retire the superseded peer (and its
+    // relationships) so discovery never returns a dead identity for a name that
+    // has moved to a new install — the "user deleted the app and reinstalled"
+    // case. Only applies when this registration actually names the peer.
+    const net = d.net;
+    const agentName = d.agentName;
+    if (net && agentName) {
+      const nameUri = d.nameUri ?? `vta:${net}:${agentName}`;
+      const superseded = this.db.prepare(
+        'SELECT peer_id FROM peers WHERE net = ? AND agent_name = ? AND peer_id <> ?',
+      ).all(net, agentName, peerId) as Array<{ peer_id: string }>;
+      for (const s of superseded) {
+        console.log(`[peer-db] retiring superseded peer ${s.peer_id.slice(0, 12)}… for name ${nameUri} (re-registered by ${peerId.slice(0, 12)}…)`);
+        this.retirePeer(s.peer_id);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -657,6 +678,32 @@ export class PeerDb {
   purgeTestPeers(): number {
     const res = this.db.prepare(`DELETE FROM peers WHERE is_test = 1`).run() as unknown as { changes?: number | bigint };
     return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Delete non-test peers that have gone silent AND are no longer reachable.
+   *
+   * A deleted/reinstalled app leaves its old peer_id row behind forever (there is
+   * no disconnect event — the device is simply gone). Those stale rows make
+   * discovery keep offering a dead peer. A peer is considered stale here only
+   * when it is BOTH not seen for `maxAgeSeconds` AND not currently connected,
+   * reachable, or holding a relay reservation — so a legitimately-offline but
+   * dialable agent is never pruned. Relationships referencing the peer are
+   * removed with it (via retirePeer). Returns the number pruned.
+   */
+  pruneStalePeers(maxAgeSeconds: number, now: number = Math.floor(Date.now() / 1000)): number {
+    const stale = this.db.prepare(
+      `SELECT peer_id FROM peers
+       WHERE is_test = 0
+         AND last_seen < ?
+         AND connected = 0 AND relay_reserved = 0`,
+    ).all(now - maxAgeSeconds) as Array<{ peer_id: string }>;
+    let pruned = 0;
+    for (const s of stale) {
+      this.retirePeer(s.peer_id);
+      pruned += 1;
+    }
+    return pruned;
   }
 
   /**
